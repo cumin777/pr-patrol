@@ -1,0 +1,4 @@
+interface:
+  display_name: "PR Patrol"
+  short_description: "Read-only triage for your open GitHub pull requests"
+  default_prompt: "Use $pr-patrol to show the three pull requests that most need my attention."

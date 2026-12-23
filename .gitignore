@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pr-patrol/
+*.local.json
+.env
+.DS_Store
