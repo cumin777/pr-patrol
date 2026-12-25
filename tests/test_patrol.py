@@ -43,7 +43,7 @@ class TestPatrol(unittest.TestCase):
         self.p["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {"state": "FAILURE"}
         self.assertIn("check_failure", self.run_scan(1)["items"][0]["flags"])
         self.assertFalse(self.run_scan(2)["items"])
-        self.assertEqual(self.run_scan(8)["items"][0]["delta"], ["weekly_recheck"])
+        self.assertFalse(self.run_scan(8)["items"])
 
     def test_human_feedback_and_author_reply(self):
         self.p["comments"]["nodes"] = [message("dev"), message("ci", "Bot")]

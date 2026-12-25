@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import github
+import dashboard
 
 PR_URL = r"https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*"
 FAILED = {"FAILURE", "ERROR"}
@@ -50,11 +51,15 @@ def read(path):
 
 
 def save(path, state):
+    write_text(path, json.dumps(state, indent=2, ensure_ascii=False))
+
+
+def write_text(path, content):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
-                                     delete=False) as temp:
-        json.dump(state, temp, indent=2, ensure_ascii=False)
+    temp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
     try:
+        with temp:
+            temp.write(content)
         os.replace(temp.name, path)
     finally:
         Path(temp.name).unlink(missing_ok=True)
@@ -114,7 +119,7 @@ def inspect(pr, login, today):
     hints = [line.strip()[:280] for line in pr["bodyText"].splitlines()
              if re.search(r"depend[s ]|stacked on|prerequisite|merge it first|"
                           r"after #|paused|draft until|依赖|暂停|等待", line, re.I)]
-    return dict(url=pr["url"], title=pr["title"], flags=flags, ci=checks,
+    return dict(url=pr["url"], title=pr["title"], updated=pr["updatedAt"], flags=flags, ci=checks,
                 review=pr["reviewDecision"], merge=pr["mergeable"],
                 merge_status=pr["mergeStateStatus"], age_days=age,
                 active_threads=len(threads), evidence=evidence[:5], context=hints[:5],
@@ -122,13 +127,14 @@ def inspect(pr, login, today):
                          if pr[k]["totalCount"] > len(pr[k]["nodes"])])
 
 
-def patrol(prs, login, state, today, changes):
+def patrol(prs, login, state, today, changes=False):
     seen, prefs = state["seen"], state["prefs"]
     queue, next_seen, muted = [], {}, 0
     open_urls = {pr["url"] for pr in prs}
     for pr in prs:
         row = inspect(pr, login, today)
         row["open_dependencies"] = dependencies(pr, open_urls)
+        row["related"] = references(pr, open_urls, row["open_dependencies"])
         url, flags = row["url"], row["flags"]
         pref, prev = prefs.get(url, {}), seen.get(url, {})
         until = pref.get("until")
@@ -150,17 +156,13 @@ def patrol(prs, login, state, today, changes):
             delta.append("resumed")
             pref.pop("until", None)
             pref.pop("wake", None)
-        last = prev.get("last", today.isoformat())
-        if not delta and (today - date.fromisoformat(last)).days >= 7 and any(
-                f in flags for f in ("changes_requested", "check_human_feedback",
-                                     "check_failure", "conflict", "stale")):
-            delta.append("weekly_recheck")
         if hidden:
             muted += 1
-        elif delta or not changes:
-            row.update(note=pref.get("note", ""), delta=delta, previous=before)
+        if not changes or (delta and not hidden):
+            row.update(note=pref.get("note", ""), delta=delta, previous=before,
+                       paused=bool(hidden), until=pref.get("until"))
             queue.append(row)
-        next_seen[url] = {"summary": summary, "last": today.isoformat() if delta else last}
+        next_seen[url] = {"summary": summary}
     gone = [u for u in seen if u not in next_seen and not prefs.get(u, {}).get("ignore")
             and prefs.get(u, {}).get("until", "") <= today.isoformat()]
     state["seen"] = next_seen
@@ -175,12 +177,28 @@ def patrol(prs, login, state, today, changes):
                 muted=muted, no_longer_listed=gone, items=queue)
 
 
+def references(pr, urls, dependencies):
+    """Explicit links are related work, not necessarily prerequisites."""
+    body = pr["bodyText"]
+    refs = {link.lower() for link in re.findall(PR_URL, body)}
+    base = pr["url"].rsplit("/", 1)[0].lower()
+    for repo, number in re.findall(r"(?<![\w/])(?:([\w.-]+/[\w.-]+))?#(\d+)\b", body):
+        prefix = f"https://github.com/{repo.lower()}/pull" if repo else base
+        refs.add(f"{prefix}/{number}")
+    return sorted(url for url in urls - {pr["url"]} - set(dependencies) if url.lower() in refs)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--account", help="Require this GitHub login")
-    cli.add_argument("--changes", action="store_true", help="Only changes and reminders")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--changes", action="store_true", help="Only changes and reminders (JSON)")
+    mode.add_argument("--dashboard", action="store_true", help="Write the full local HTML board")
     cli.add_argument("--record", action="store_true", help="Advance the local checkpoint")
     commands = cli.add_subparsers(dest="action")
+    refine = commands.add_parser("refine", help="Add specific advice to the current board")
+    refine.add_argument("snapshot")
+    refine.add_argument("--tip", nargs=2, action="append", required=True, metavar=("URL", "TEXT"))
     for name in ("note", "snooze", "ignore", "resume"):
         sub = commands.add_parser(name)
         sub.add_argument("url")
@@ -188,6 +206,14 @@ def main():
             sub.add_argument("value")
     args = cli.parse_args()
     today = date.today()
+    if args.action == "refine":
+        if not args.account:
+            cli.error("Supply --account before refine")
+        board = state_path(args.account).with_suffix(".html")
+        html = dashboard.refine(board.read_text(encoding="utf-8"), args.snapshot, args.tip)
+        write_text(board, html)
+        print(board.resolve())
+        return
     if args.action:
         if not args.account or not re.fullmatch(PR_URL, args.url):
             cli.error("Supply --account before the action and a canonical GitHub PR URL")
@@ -216,9 +242,15 @@ def main():
     path = state_path(login)
     state = read(path)
     output = patrol(prs, login, state, today, args.changes)
-    print(json.dumps(output, ensure_ascii=False), flush=True)
+    if args.dashboard:
+        board = path.with_suffix(".html").resolve()
+        if len(output["items"]) != output["open"]:
+            raise RuntimeError("Incomplete dashboard")
+        write_text(board, dashboard.render(output, datetime.now().astimezone()))
+        output["dashboard"] = str(board)
     if args.record:
         save(path, state)
+    print(json.dumps(output, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
